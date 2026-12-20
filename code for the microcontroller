@@ -1,0 +1,1033 @@
+/* =====================================================================
+   REHAB DEVICE - FULLY INTEGRATED (WiFi Dashboard + Bug Fixes)
+   
+   PIN CHANGES vs original:
+     - btn4_RepAdd : GPIO 26  (was 15 — GPIO 15 is a strapping pin with
+                               hardware pull-down on most ESP32 boards,
+                               causing it to read LOW constantly)
+     - btn5_Time   : GPIO 27  (was 19 — safe GPIO)
+     - Buzzer      : GPIO 18  (Active Low, unchanged)
+     - MPU I2C     : SDA=13, SCL=14 (unchanged)
+     - OLED I2C    : SDA=21, SCL=22 (unchanged)
+   
+   BUG FIXES:
+     1. finishWorkout() removed from updateUI() — prevents double-call
+     2. Timer underflow fixed with signed arithmetic
+     3. Short-circuit button OR on page 5 fixed
+     4. targetReps gets a decrement button and upper bound (99)
+     5. showWelcome() now actually shows something
+     6. menuSelection reset when returning to page 1
+   
+   WIFI DASHBOARD (same connection logic as original):
+     - Static IP  : 10.54.7.96
+     - mDNS name  : http://rehab.local
+     - Endpoints  : /status (JSON), /start, /stop, /setreps, /settime, /setmode
+   ===================================================================== */
+
+/* ---------- LIBRARIES ---------- */
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <math.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+
+/* ---------- WIFI CONFIG (identical syntax to your original) ---------- */
+IPAddress local_IP(10, 54, 7, 96);
+IPAddress gateway(10, 54, 7, 1);
+IPAddress subnet(255, 255, 255, 0);
+
+const char* ssid     = "Adhithyan";
+const char* password = "12345600";
+
+WebServer server(80);
+
+/* ---------- SCREEN CONFIG ---------- */
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT  64
+
+TwoWire I2C_OLED = TwoWire(1);
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &I2C_OLED, -1);
+
+/* ---------- PIN MAPPING ---------- */
+const int btn1_Page   = 32;
+const int btn2_Scroll = 33;
+const int btn3_Select = 25;
+const int btn4_RepAdd = 26;  // FIXED: was 15 (strapping pin)
+const int btn5_Time   = 27;  // FIXED: was 19
+const int btn6_Stop   = 4;
+const int buzzerPin   = 18;  // Active Low
+
+#define MPU_SDA  13
+#define MPU_SCL  14
+#define MPU_ADDR 0x68
+
+/* ---------- STATE VARIABLES ---------- */
+int  currentPage     = 1;
+int  menuSelection   = 0;   // 0=Reps, 1=Timer, 2=Free
+int  targetReps      = 10;
+int  targetMinutes   = 1;
+int  currentReps     = 0;
+bool workoutActive   = false;
+
+unsigned long workoutStartTime  = 0;
+unsigned long workoutDuration   = 0;
+unsigned long finalTimeElapsed  = 0;
+
+/* ---------- DEBOUNCE ---------- */
+unsigned long lastButtonPressMillis[6] = {0,0,0,0,0,0};
+const unsigned long DEBOUNCE_MS = 200;
+
+/* ---------- MPU ---------- */
+float lastPitch    = 0.0f;
+bool  repState     = false;
+unsigned long lastRepMillis = 0;
+const unsigned long REP_DEBOUNCE      = 400;
+const float REP_PITCH_THRESHOLD  = 20.0f;
+const float REP_RETURN_THRESHOLD =  8.0f;
+const float MPU_SMOOTH_ALPHA     =  0.6f;
+
+/* ---------- UI TIMING ---------- */
+unsigned long lastUIUpdate = 0;
+const unsigned long UI_UPDATE_MS = 100;
+
+/* ---------- WIFI STATUS ---------- */
+bool wifiConnected = false;
+
+/* =====================================================================
+   HTML DASHBOARD PAGE
+   ===================================================================== */
+const char* htmlPage = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>REHAB DEVICE</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Courier New', monospace;
+      background: #0a0a0a;
+      color: #00ffcc;
+      min-height: 100vh;
+      padding: 20px;
+    }
+    h1 {
+      text-align: center;
+      font-size: 2rem;
+      letter-spacing: 6px;
+      text-shadow: 0 0 15px #00ffcc;
+      margin-bottom: 6px;
+    }
+    .subtitle {
+      text-align: center;
+      font-size: 0.75rem;
+      color: #007755;
+      letter-spacing: 3px;
+      margin-bottom: 20px;
+    }
+
+    /* STATUS STRIP */
+    #statusStrip {
+      text-align: center;
+      font-size: 0.8rem;
+      margin-bottom: 20px;
+      color: #555;
+    }
+    #statusStrip span { color: #00ffcc; }
+
+    /* GRID */
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      max-width: 640px;
+      margin: 0 auto;
+    }
+    .card {
+      background: #111;
+      border: 1px solid #00332a;
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card.full { grid-column: 1 / -1; }
+    .card-title {
+      font-size: 0.65rem;
+      letter-spacing: 3px;
+      color: #007755;
+      margin-bottom: 10px;
+    }
+
+    /* LIVE STATS */
+    .stat-big {
+      font-size: 4rem;
+      font-weight: bold;
+      color: #00ffcc;
+      text-shadow: 0 0 20px #00ffcc88;
+      text-align: center;
+      line-height: 1;
+    }
+    .stat-label {
+      text-align: center;
+      font-size: 0.65rem;
+      color: #007755;
+      letter-spacing: 2px;
+      margin-top: 4px;
+    }
+
+    /* ACTIVE INDICATOR */
+    #activeIndicator {
+      display: inline-block;
+      width: 10px; height: 10px;
+      border-radius: 50%;
+      background: #333;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    #activeIndicator.on { background: #00ffcc; box-shadow: 0 0 8px #00ffcc; }
+
+    /* BUTTONS */
+    .btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .btn {
+      flex: 1;
+      padding: 12px 8px;
+      font-size: 0.8rem;
+      font-family: 'Courier New', monospace;
+      letter-spacing: 2px;
+      background: #1a1a1a;
+      color: #00ffcc;
+      border: 1px solid #00ffcc44;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.2s;
+      min-width: 80px;
+    }
+    .btn:hover { border-color: #00ffcc; box-shadow: 0 0 12px #00ffcc44; }
+    .btn:active { background: #00ffcc22; }
+    .btn.danger { border-color: #ff336644; color: #ff3366; }
+    .btn.danger:hover { border-color: #ff3366; box-shadow: 0 0 12px #ff336644; }
+    .btn.active-btn { background: #003322; border-color: #00ffcc; }
+
+    /* MODE SELECTOR */
+    .mode-row { display: flex; gap: 6px; }
+    .mode-btn {
+      flex: 1;
+      padding: 10px 4px;
+      font-size: 0.7rem;
+      font-family: 'Courier New', monospace;
+      letter-spacing: 1px;
+      background: #1a1a1a;
+      color: #007755;
+      border: 1px solid #003322;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.2s;
+      text-align: center;
+    }
+    .mode-btn.selected {
+      background: #003322;
+      color: #00ffcc;
+      border-color: #00ffcc;
+    }
+
+    /* NUMBER CONTROL */
+    .num-control {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      justify-content: center;
+    }
+    .num-control .val {
+      font-size: 2.5rem;
+      min-width: 60px;
+      text-align: center;
+      color: #00ffcc;
+    }
+    .num-btn {
+      width: 36px; height: 36px;
+      background: #1a1a1a;
+      color: #00ffcc;
+      border: 1px solid #00ffcc44;
+      border-radius: 6px;
+      font-size: 1.2rem;
+      cursor: pointer;
+      line-height: 36px;
+      text-align: center;
+      transition: all 0.15s;
+    }
+    .num-btn:hover { border-color: #00ffcc; }
+
+    /* PITCH METER */
+    .pitch-bar-wrap {
+      background: #1a1a1a;
+      border-radius: 4px;
+      height: 12px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .pitch-bar {
+      height: 100%;
+      background: #00ffcc;
+      border-radius: 4px;
+      transition: width 0.1s;
+    }
+    .pitch-val {
+      font-size: 1.4rem;
+      text-align: center;
+      color: #00ffcc;
+      margin-top: 6px;
+    }
+
+    /* PROGRESS BAR (reps) */
+    .progress-wrap {
+      background: #1a1a1a;
+      border-radius: 4px;
+      height: 8px;
+      margin-top: 10px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      background: #00ffcc;
+      border-radius: 4px;
+      transition: width 0.3s;
+    }
+
+    /* LOG */
+    #eventLog {
+      height: 80px;
+      overflow-y: auto;
+      font-size: 0.7rem;
+      color: #444;
+      line-height: 1.6;
+    }
+    #eventLog .entry { color: #007755; }
+    #eventLog .entry.rep { color: #00ffcc; }
+    #eventLog .entry.done { color: #ffcc00; }
+  </style>
+</head>
+<body>
+  <h1>&#9670; REHAB</h1>
+  <div class="subtitle">MOTION THERAPY CONTROLLER</div>
+
+  <div id="statusStrip">WiFi: <span>10.54.7.96</span> &nbsp;|&nbsp; mDNS: <span>rehab.local</span> &nbsp;|&nbsp; <span id="pollStatus">connecting...</span></div>
+
+  <div class="grid">
+
+    <!-- LIVE REPS + TIME -->
+    <div class="card">
+      <div class="card-title">CURRENT REPS</div>
+      <div class="stat-big" id="repCount">--</div>
+      <div class="stat-label">/ <span id="repTarget">--</span> TARGET</div>
+      <div class="progress-wrap"><div class="progress-bar" id="repProgress" style="width:0%"></div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">ELAPSED / REMAINING</div>
+      <div class="stat-big" id="timeDisplay">--</div>
+      <div class="stat-label" id="timeLabel">SECONDS</div>
+    </div>
+
+    <!-- STATUS + CONTROLS -->
+    <div class="card full">
+      <div class="card-title">
+        <span id="activeIndicator"></span>
+        WORKOUT STATUS: <span id="statusText">IDLE</span>
+      </div>
+      <div class="btn-row" style="margin-top:10px">
+        <button class="btn active-btn" onclick="startWorkout()">&#9654; START</button>
+        <button class="btn danger"     onclick="stopWorkout()">&#9632; STOP</button>
+      </div>
+    </div>
+
+    <!-- MODE -->
+    <div class="card">
+      <div class="card-title">MODE</div>
+      <div class="mode-row">
+        <div class="mode-btn" id="mode0" onclick="setMode(0)">REPS</div>
+        <div class="mode-btn" id="mode1" onclick="setMode(1)">TIMER</div>
+        <div class="mode-btn" id="mode2" onclick="setMode(2)">FREE</div>
+      </div>
+    </div>
+
+    <!-- PITCH SENSOR -->
+    <div class="card">
+      <div class="card-title">MPU PITCH ANGLE</div>
+      <div class="pitch-val"><span id="pitchVal">0.0</span>&deg;</div>
+      <div class="pitch-bar-wrap">
+        <div class="pitch-bar" id="pitchBar" style="width:0%"></div>
+      </div>
+      <div class="stat-label" id="repStateLabel">WAITING</div>
+    </div>
+
+    <!-- TARGET REPS -->
+    <div class="card">
+      <div class="card-title">TARGET REPS</div>
+      <div class="num-control">
+        <div class="num-btn" onclick="adjustReps(-1)">&#8722;</div>
+        <div class="val" id="targetRepsDisplay">10</div>
+        <div class="num-btn" onclick="adjustReps(1)">+</div>
+      </div>
+    </div>
+
+    <!-- TARGET TIME -->
+    <div class="card">
+      <div class="card-title">TARGET TIME (MIN)</div>
+      <div class="num-control">
+        <div class="num-btn" onclick="adjustTime(-1)">&#8722;</div>
+        <div class="val" id="targetTimeDisplay">1</div>
+        <div class="num-btn" onclick="adjustTime(1)">+</div>
+      </div>
+    </div>
+
+    <!-- EVENT LOG -->
+    <div class="card full">
+      <div class="card-title">EVENT LOG</div>
+      <div id="eventLog"></div>
+    </div>
+
+  </div>
+
+<script>
+  let lastReps = -1;
+  let localTargetReps = 10;
+  let localTargetMins = 1;
+  let localMode = 0;
+
+  function log(msg, cls='entry') {
+    const el = document.getElementById('eventLog');
+    const d = document.createElement('div');
+    d.className = 'entry ' + cls;
+    const t = new Date().toLocaleTimeString();
+    d.textContent = '[' + t + '] ' + msg;
+    el.insertBefore(d, el.firstChild);
+    if (el.children.length > 30) el.removeChild(el.lastChild);
+  }
+
+  function setMode(m) {
+    localMode = m;
+    fetch('/setmode?val=' + m).catch(()=>{});
+    updateModeUI(m);
+    log('Mode set: ' + ['REPS','TIMER','FREE'][m]);
+  }
+
+  function updateModeUI(m) {
+    [0,1,2].forEach(i => {
+      document.getElementById('mode'+i).classList.toggle('selected', i === m);
+    });
+  }
+
+  function adjustReps(delta) {
+    localTargetReps = Math.max(1, Math.min(99, localTargetReps + delta));
+    document.getElementById('targetRepsDisplay').textContent = localTargetReps;
+    fetch('/setreps?val=' + localTargetReps).catch(()=>{});
+    log('Target reps: ' + localTargetReps);
+  }
+
+  function adjustTime(delta) {
+    localTargetMins = Math.max(1, Math.min(60, localTargetMins + delta));
+    document.getElementById('targetTimeDisplay').textContent = localTargetMins;
+    fetch('/settime?val=' + localTargetMins).catch(()=>{});
+    log('Target time: ' + localTargetMins + ' min');
+  }
+
+  function startWorkout() {
+    fetch('/start').then(() => log('Workout STARTED', 'done')).catch(()=>{});
+  }
+
+  function stopWorkout() {
+    fetch('/stop').then(() => log('Workout STOPPED', 'done')).catch(()=>{});
+  }
+
+  function poll() {
+    fetch('/status')
+      .then(r => r.json())
+      .then(d => {
+        document.getElementById('pollStatus').textContent = 'LIVE';
+
+        // Reps
+        document.getElementById('repCount').textContent = d.reps;
+        document.getElementById('repTarget').textContent = d.targetReps;
+        const pct = d.targetReps > 0 ? Math.min(100, (d.reps / d.targetReps) * 100) : 0;
+        document.getElementById('repProgress').style.width = pct + '%';
+
+        // Time
+        if (d.mode === 1 && d.active) {
+          document.getElementById('timeDisplay').textContent = Math.max(0, d.remaining);
+          document.getElementById('timeLabel').textContent = 'SECONDS LEFT';
+        } else {
+          document.getElementById('timeDisplay').textContent = d.elapsed;
+          document.getElementById('timeLabel').textContent = 'SECONDS ELAPSED';
+        }
+
+        // Status
+        const active = d.active;
+        document.getElementById('activeIndicator').className = active ? 'on' : '';
+        document.getElementById('statusText').textContent = active ? 'ACTIVE' : 'IDLE';
+
+        // Pitch
+        const pitch = parseFloat(d.pitch);
+        document.getElementById('pitchVal').textContent = pitch.toFixed(1);
+        const barPct = Math.min(100, Math.abs(pitch) / 90 * 100);
+        document.getElementById('pitchBar').style.width = barPct + '%';
+        document.getElementById('repStateLabel').textContent = d.repState ? 'IN MOTION' : 'AT REST';
+
+        // Mode sync
+        if (d.mode !== localMode) {
+          localMode = d.mode;
+          updateModeUI(d.mode);
+        }
+
+        // Sync targets
+        localTargetReps = d.targetReps;
+        localTargetMins = d.targetMins;
+        document.getElementById('targetRepsDisplay').textContent = d.targetReps;
+        document.getElementById('targetTimeDisplay').textContent = d.targetMins;
+
+        // Rep event
+        if (d.reps !== lastReps && d.reps > 0 && d.active) {
+          log('Rep counted! Total: ' + d.reps, 'rep');
+          lastReps = d.reps;
+        }
+
+        // Finish event
+        if (!d.active && lastReps >= 0) {
+          // already logged by stop button or auto-finish — no duplicate needed
+        }
+      })
+      .catch(() => {
+        document.getElementById('pollStatus').textContent = 'OFFLINE';
+      });
+  }
+
+  // Initial mode UI
+  updateModeUI(0);
+  log('Dashboard connected');
+  setInterval(poll, 300); // Poll every 300ms
+  poll();
+</script>
+</body>
+</html>
+)rawliteral";
+
+/* =====================================================================
+   PROTOTYPES
+   ===================================================================== */
+void initHardware();
+void initWiFi();
+void setupWebServer();
+void handleButtons();
+bool readButton(int pin, int index);
+void startWorkout();
+void finishWorkout();
+void updateUI();
+void beepShort();
+void beepDoubleWrong();
+void beepLong();
+void readMPUAndDetectReps();
+float computePitchFromAccel(float ax, float ay, float az);
+bool mpuWake();
+bool readMPURaw(int16_t &ax, int16_t &ay, int16_t &az, int16_t &gx, int16_t &gy, int16_t &gz);
+
+/* =====================================================================
+   SETUP
+   ===================================================================== */
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+  Serial.println("\n=== REHAB DEVICE BOOT ===");
+
+  initHardware();
+  initWiFi();
+  setupWebServer();
+
+  showWelcome();
+}
+
+/* =====================================================================
+   MAIN LOOP
+   ===================================================================== */
+void loop() {
+  // Web server must be serviced every loop iteration to stay responsive
+  server.handleClient();
+
+  handleButtons();
+  readMPUAndDetectReps();
+
+  if (millis() - lastUIUpdate >= UI_UPDATE_MS) {
+    updateUI();
+    lastUIUpdate = millis();
+  }
+
+  delay(5); // yield to background tasks
+}
+
+/* =====================================================================
+   HARDWARE INIT
+   ===================================================================== */
+void initHardware() {
+  pinMode(btn1_Page,   INPUT_PULLUP);
+  pinMode(btn2_Scroll, INPUT_PULLUP);
+  pinMode(btn3_Select, INPUT_PULLUP);
+  pinMode(btn4_RepAdd, INPUT_PULLUP);
+  pinMode(btn5_Time,   INPUT_PULLUP);
+  pinMode(btn6_Stop,   INPUT_PULLUP);
+
+  pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, HIGH); // Active Low — HIGH = silent
+
+  Serial.println("MPU I2C on SDA=13, SCL=14");
+  Wire.begin(MPU_SDA, MPU_SCL);
+  Wire.setClock(100000);
+  delay(10);
+
+  if (mpuWake()) Serial.println("MPU wake OK");
+  else           Serial.println("MPU wake FAILED — check wiring");
+  delay(50);
+
+  int16_t ax, ay, az, gx, gy, gz;
+  if (readMPURaw(ax, ay, az, gx, gy, gz))
+    Serial.println("MPU raw read OK");
+  else
+    Serial.println("MPU read FAILED — check AD0->GND and SDA/SCL");
+
+  Serial.println("OLED I2C on SDA=21, SCL=22");
+  I2C_OLED.begin(21, 22);
+  I2C_OLED.setClock(400000);
+  delay(10);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C))
+    Serial.println("OLED FAILED — check wiring");
+  else {
+    Serial.println("OLED OK");
+    display.clearDisplay();
+    display.display();
+  }
+}
+
+/* =====================================================================
+   WIFI INIT (same config pattern as your original)
+   ===================================================================== */
+void initWiFi() {
+  if (!WiFi.config(local_IP, gateway, subnet))
+    Serial.println("Static IP config failed");
+
+  Serial.println("Connecting to WiFi...");
+  WiFi.begin(ssid, password);
+
+  // Show connecting on OLED while waiting
+  int dots = 0;
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED) {
+    if (millis() - wifiStart > 15000) {
+      Serial.println("WiFi timeout — running without network");
+      return;
+    }
+    delay(500);
+    Serial.print(".");
+
+    // Simple OLED feedback
+    display.clearDisplay();
+    display.setTextSize(1);
+    display.setTextColor(WHITE);
+    display.setCursor(0, 10); display.print("Connecting WiFi");
+    String dotStr = "";
+    for (int i = 0; i < (dots % 4); i++) dotStr += ".";
+    display.setCursor(0, 26); display.print(dotStr);
+    display.display();
+    dots++;
+  }
+
+  wifiConnected = true;
+  Serial.println("\n--- WiFi CONNECTED ---");
+  Serial.print("IP: "); Serial.println(WiFi.localIP());
+
+  if (MDNS.begin("rehab"))
+    Serial.println("mDNS: http://rehab.local");
+}
+
+/* =====================================================================
+   WEB SERVER ROUTES
+   ===================================================================== */
+void setupWebServer() {
+  // Main dashboard page
+  server.on("/", []() {
+    server.send(200, "text/html", htmlPage);
+  });
+
+  // Live JSON status — polled by dashboard every 300ms
+  server.on("/status", []() {
+    long elapsed   = workoutActive ? (long)((millis() - workoutStartTime) / 1000UL) : (long)finalTimeElapsed;
+    long remaining = workoutActive ? (long)((workoutDuration - (millis() - workoutStartTime)) / 1000UL) : 0L;
+
+    // Clamp remaining to 0
+    if (remaining < 0) remaining = 0;
+
+    String json = "{";
+    json += "\"reps\":"       + String(currentReps)   + ",";
+    json += "\"targetReps\":" + String(targetReps)    + ",";
+    json += "\"targetMins\":" + String(targetMinutes) + ",";
+    json += "\"elapsed\":"    + String(elapsed)       + ",";
+    json += "\"remaining\":"  + String(remaining)     + ",";
+    json += "\"active\":"     + String(workoutActive ? "true" : "false") + ",";
+    json += "\"mode\":"       + String(menuSelection) + ",";
+    json += "\"pitch\":"      + String(lastPitch, 2)  + ",";
+    json += "\"repState\":"   + String(repState ? "true" : "false");
+    json += "}";
+
+    server.sendHeader("Access-Control-Allow-Origin", "*");
+    server.send(200, "application/json", json);
+  });
+
+  // Start workout
+  server.on("/start", []() {
+    if (!workoutActive) {
+      startWorkout();
+      Serial.println("[Web] Workout started");
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  // Stop workout
+  server.on("/stop", []() {
+    if (workoutActive) {
+      finishWorkout();
+      Serial.println("[Web] Workout stopped");
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  // Set target reps: /setreps?val=15
+  server.on("/setreps", []() {
+    if (server.hasArg("val")) {
+      int v = server.arg("val").toInt();
+      if (v >= 1 && v <= 99) {
+        targetReps = v;
+        Serial.printf("[Web] targetReps = %d\n", targetReps);
+      }
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  // Set target time: /settime?val=5
+  server.on("/settime", []() {
+    if (server.hasArg("val")) {
+      int v = server.arg("val").toInt();
+      if (v >= 1 && v <= 60) {
+        targetMinutes = v;
+        Serial.printf("[Web] targetMinutes = %d\n", targetMinutes);
+      }
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  // Set mode: /setmode?val=0 (0=reps,1=timer,2=free)
+  server.on("/setmode", []() {
+    if (server.hasArg("val")) {
+      int v = server.arg("val").toInt();
+      if (v >= 0 && v <= 2) {
+        menuSelection = v;
+        Serial.printf("[Web] mode = %d\n", menuSelection);
+      }
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.begin();
+  Serial.println("Web server started");
+}
+
+/* =====================================================================
+   BUTTON HANDLING
+   ===================================================================== */
+bool readButton(int pin, int index) {
+  bool pressed = (digitalRead(pin) == LOW);
+  if (pressed) {
+    unsigned long now = millis();
+    if (now - lastButtonPressMillis[index] >= DEBOUNCE_MS) {
+      lastButtonPressMillis[index] = now;
+      return true;
+    }
+  }
+  return false;
+}
+
+void handleButtons() {
+  if (currentPage == 1) {
+    if (readButton(btn1_Page, 0)) { currentPage = 2; }
+  }
+  else if (currentPage == 2) {
+    if (readButton(btn2_Scroll, 1)) {
+      menuSelection++;
+      if (menuSelection > 2) menuSelection = 0;
+    }
+    if (readButton(btn3_Select, 2)) {
+      if      (menuSelection == 0) currentPage = 30;
+      else if (menuSelection == 1) currentPage = 31;
+      else                        { startWorkout(); currentPage = 4; }
+    }
+  }
+  else if (currentPage == 30) {
+    // btn4 increments, btn2 decrements (FIX: added decrement)
+    if (readButton(btn4_RepAdd, 3)) {
+      if (targetReps < 99) targetReps++;
+    }
+    if (readButton(btn2_Scroll, 1)) {
+      if (targetReps > 1) targetReps--;
+    }
+    if (readButton(btn3_Select, 2)) { startWorkout(); currentPage = 4; }
+    if (readButton(btn6_Stop, 5))   { currentPage = 2; }
+  }
+  else if (currentPage == 31) {
+    if (readButton(btn5_Time, 4)) {
+      targetMinutes++;
+      if (targetMinutes > 60) targetMinutes = 1;
+    }
+    if (readButton(btn2_Scroll, 1)) {
+      if (targetMinutes > 1) targetMinutes--;
+    }
+    if (readButton(btn3_Select, 2)) { startWorkout(); currentPage = 4; }
+    if (readButton(btn6_Stop, 5))   { currentPage = 2; }
+  }
+  else if (currentPage == 4 && workoutActive) {
+    if (readButton(btn4_RepAdd, 3)) {
+      currentReps++;
+      beepShort();
+      Serial.printf("Manual Rep -> %d\n", currentReps);
+    }
+    if (readButton(btn6_Stop, 5)) {
+      finishWorkout();
+    }
+  }
+  else if (currentPage == 5) {
+    // FIX: evaluate both buttons independently to avoid short-circuit debounce skip
+    bool b1 = readButton(btn1_Page, 0);
+    bool b6 = readButton(btn6_Stop, 5);
+    if (b1 || b6) {
+      currentPage    = 1;
+      menuSelection  = 0; // FIX: reset mode when returning to start
+    }
+  }
+}
+
+/* =====================================================================
+   WORKOUT CONTROL
+   ===================================================================== */
+void startWorkout() {
+  currentReps       = 0;
+  workoutActive     = true;
+  workoutStartTime  = millis();
+  workoutDuration   = (unsigned long)targetMinutes * 60000UL;
+  repState          = false;
+  Serial.printf("Workout started | mode=%d reps=%d mins=%d\n",
+                menuSelection, targetReps, targetMinutes);
+  beepShort();
+}
+
+void finishWorkout() {
+  finalTimeElapsed = (millis() - workoutStartTime) / 1000UL;
+  workoutActive    = false;
+  currentPage      = 5;
+  Serial.printf("Workout done | Reps=%d Time=%lus\n", currentReps, finalTimeElapsed);
+  beepLong();
+}
+
+/* =====================================================================
+   MPU RAW I2C
+   ===================================================================== */
+bool mpuWake() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  return (Wire.endTransmission() == 0);
+}
+
+bool readMPURaw(int16_t &ax, int16_t &ay, int16_t &az,
+                int16_t &gx, int16_t &gy, int16_t &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  uint8_t count = Wire.requestFrom((int)MPU_ADDR, 14, (int)true);
+  if (count < 14) return false;
+  uint8_t buf[14];
+  for (int i = 0; i < 14; i++) buf[i] = Wire.read();
+  ax = (int16_t)((buf[0]  << 8) | buf[1]);
+  ay = (int16_t)((buf[2]  << 8) | buf[3]);
+  az = (int16_t)((buf[4]  << 8) | buf[5]);
+  gx = (int16_t)((buf[8]  << 8) | buf[9]);
+  gy = (int16_t)((buf[10] << 8) | buf[11]);
+  gz = (int16_t)((buf[12] << 8) | buf[13]);
+  return true;
+}
+
+/* =====================================================================
+   REP DETECTION
+   ===================================================================== */
+void readMPUAndDetectReps() {
+  if (!workoutActive) return;
+
+  int16_t ax_r, ay_r, az_r, gx_r, gy_r, gz_r;
+  if (!readMPURaw(ax_r, ay_r, az_r, gx_r, gy_r, gz_r)) return;
+
+  float ax = ax_r / 16384.0f;
+  float ay = ay_r / 16384.0f;
+  float az = az_r / 16384.0f;
+
+  float pitch = computePitchFromAccel(ax, ay, az);
+  float smoothPitch = MPU_SMOOTH_ALPHA * lastPitch + (1.0f - MPU_SMOOTH_ALPHA) * pitch;
+  lastPitch = smoothPitch;
+
+  unsigned long now = millis();
+
+  if (!repState) {
+    if (smoothPitch > REP_PITCH_THRESHOLD && (now - lastRepMillis) > REP_DEBOUNCE) {
+      repState = true;
+    }
+  } else {
+    if (smoothPitch < REP_RETURN_THRESHOLD) {
+      if ((now - lastRepMillis) > REP_DEBOUNCE) {
+        currentReps++;
+        lastRepMillis = now;
+        Serial.printf("Auto Rep -> %d (pitch=%.2f)\n", currentReps, smoothPitch);
+        beepShort();
+        // Auto-finish on rep goal (mode 0 only)
+        if (menuSelection == 0 && targetReps > 0 && currentReps >= targetReps) {
+          finishWorkout();
+          return;
+        }
+      }
+      repState = false;
+    }
+  }
+
+  // Timer auto-stop
+  // FIX: use signed comparison to avoid unsigned underflow
+  if (menuSelection == 1 && workoutActive) {
+    long elapsed = (long)(millis() - workoutStartTime);
+    if (elapsed >= (long)workoutDuration) {
+      finishWorkout();
+    }
+  }
+}
+
+float computePitchFromAccel(float ax, float ay, float az) {
+  return atan2f(-ax, sqrtf(ay * ay + az * az)) * 180.0f / (float)M_PI;
+}
+
+/* =====================================================================
+   OLED UI
+   ===================================================================== */
+void updateUI() {
+  display.clearDisplay();
+  display.setTextColor(WHITE);
+
+  if (currentPage == 1) {
+    display.setTextSize(2);
+    display.setCursor(15, 5);  display.print("REHAB");
+    display.setTextSize(1);
+    display.setCursor(10, 30); display.print("Btn 1 to start");
+    if (wifiConnected) {
+      display.setCursor(0, 48); display.print("WiFi: rehab.local");
+    } else {
+      display.setCursor(10, 48); display.print("WiFi: offline");
+    }
+  }
+  else if (currentPage == 2) {
+    display.setTextSize(1);
+    display.setCursor(0, 0); display.print("SELECT MODE:");
+    display.setCursor(10, 18); display.print(menuSelection == 0 ? "> Set Reps"   : "  Set Reps");
+    display.setCursor(10, 30); display.print(menuSelection == 1 ? "> Set Timer"  : "  Set Timer");
+    display.setCursor(10, 42); display.print(menuSelection == 2 ? "> Free Count" : "  Free Count");
+    display.setCursor(0, 56);  display.print("[Scroll][Select]");
+  }
+  else if (currentPage == 30) {
+    display.setTextSize(1);
+    display.setCursor(0, 0); display.print("TARGET REPS:");
+    display.setTextSize(3);
+    display.setCursor(45, 20); display.print(targetReps);
+    display.setTextSize(1);
+    display.setCursor(0, 56); display.print("[4:+] [Scroll:-] [3:OK]");
+  }
+  else if (currentPage == 31) {
+    display.setTextSize(1);
+    display.setCursor(0, 0); display.print("SET MINUTES:");
+    display.setTextSize(3);
+    display.setCursor(50, 20); display.print(targetMinutes);
+    display.setTextSize(1);
+    display.setCursor(0, 56); display.print("[5:+] [Scroll:-] [3:OK]");
+  }
+  else if (currentPage == 4) {
+    display.setTextSize(1);
+    display.setCursor(0, 0); display.print("ACTIVE");
+    if (wifiConnected) { display.setCursor(70, 0); display.print("(WiFi ON)"); }
+
+    display.setTextSize(4);
+    display.setCursor(35, 14); display.print(currentReps);
+
+    display.setTextSize(1);
+    display.setCursor(0, 56);
+
+    if (menuSelection == 1) {
+      // FIX: signed remaining so we don't show overflow
+      long elapsed   = (long)(millis() - workoutStartTime);
+      long remaining = ((long)workoutDuration - elapsed) / 1000L;
+      if (remaining < 0) remaining = 0;
+      display.print("Left: "); display.print(remaining); display.print("s");
+    } else {
+      long elapsed = (long)(millis() - workoutStartTime) / 1000L;
+      display.print("Time: "); display.print(elapsed); display.print("s");
+      if (menuSelection == 0) {
+        display.print(" /"); display.print(targetReps);
+      }
+    }
+  }
+  else if (currentPage == 5) {
+    display.setTextSize(2);
+    display.setCursor(20, 2); display.print("DONE!");
+    display.setTextSize(1);
+    display.setCursor(0, 28); display.print("Reps: "); display.print(currentReps);
+    display.setCursor(0, 40); display.print("Time: "); display.print(finalTimeElapsed); display.print("s");
+    display.setCursor(0, 55); display.print("Btn1 or Stop -> Menu");
+  }
+
+  display.display();
+}
+
+/* FIX: showWelcome now actually shows something */
+void showWelcome() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(WHITE);
+  display.setCursor(20, 10); display.print("REHAB");
+  display.setTextSize(1);
+  display.setCursor(25, 35); display.print("Loading...");
+  display.display();
+  delay(1200);
+  display.clearDisplay();
+  display.display();
+}
+
+/* =====================================================================
+   BUZZER (Active Low)
+   ===================================================================== */
+void beepShort() {
+  digitalWrite(buzzerPin, LOW);
+  delay(80);
+  digitalWrite(buzzerPin, HIGH);
+}
+
+void beepDoubleWrong() {
+  for (int i = 0; i < 2; i++) {
+    digitalWrite(buzzerPin, LOW);
+    delay(80);
+    digitalWrite(buzzerPin, HIGH);
+    delay(60);
+  }
+}
+
+void beepLong() {
+  digitalWrite(buzzerPin, LOW);
+  delay(350);
+  digitalWrite(buzzerPin, HIGH);
+}
